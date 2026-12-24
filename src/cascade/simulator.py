@@ -47,7 +47,7 @@ class Simulator:
         self.func_name = func_name
 
         ex = tvm.compile(self.model, self.target)
-        device = tvm_tirx.cuda
+        device = tvm_tirx.cuda()
         vm = relax.VirtualMachine(ex, device)
 
         # Execute a warm-up run
@@ -58,10 +58,15 @@ class Simulator:
         vm.set_instrument(self.profiler.__call__)
 
         # Execute the requested function ("forward", "prefill", "decode", etc.) with profiling on
-        # Also create a perf counter to get the end-to-end duration of the function call
-        start = perf_counter_ns()
         profile = vm[func_name](inputs)
         device.sync()
+
+        # To accurately measure the end-to-end timing of the function, we must create a new, uninstrumented VM
+        vm = relax.VirtualMachine(ex, device)
+        
+        # Start a perf_counter_ns to record the end-to-end timing of function execution
+        start = perf_counter_ns()
+        vm[func_name](inputs)
 
         # Store the end-to-end duration of the function's execution in ms
         self.e2e_duration = (perf_counter_ns() - start) / 1000000

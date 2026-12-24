@@ -1,15 +1,23 @@
 from dataclasses import dataclass
 from typing import Any
 from tvm.relax import VMInstrumentReturnKind
+from cuda.bindings import runtime
 import tvm
+import tvm_ffi
+import tvm_tirx
 from time import perf_counter_ns
 
 @dataclass
 class Profiler:
     # maps function names to lists of tuples containing an input shape (any) and the runtime duration in ms (float)
     timings: dict[str, list[tuple[Any, float]]]
+    # holds a handle to the CUDA device being profiled (used for getting the RelaxVM's CUDA stream context)
+    device: tvm_tirx.cuda
     # marks current start time in between instrument calls
     start: int
+    # keep mapping of functions to timing events in order to get the elapsed timings once all stream operations have finished executing
+    # removes synchronization overhead from getting the elapsed timing per kernel, which could impact end-to-end timing accuracy
+    events: dict[str, tuple[runtime.cudaEvent_t, runtime.cudaEvent_t | None]]
 
     def __init__(self, func_symbols: list[str]):
         self.timings = {func_symbol: [] for func_symbol in func_symbols}
@@ -31,17 +39,52 @@ class Profiler:
         # Distinguish using a list of input shapes across all Tensor inputs
         shapes = [tuple(t.shape) for t in tensors]
 
-        if before_run:
-            # Timestamp the current time before the function is executed
-            self.start = perf_counter_ns()
-        else:
-            # Get the delta in time from the start of the function call and convert to ms
-            time_diff = (perf_counter_ns() - self.start) / 1000000
+        # Get the current CUDA stream
+        stream = tvm_ffi.get_raw_stream(self.device)      
 
-            # If there are no tensors in the input, then key the timing by "None"
+        if before_run:
+            # Create a "start" event before this function executes
+            start = start_time_event(stream)
+            self.events[func_symbol] = (start, None)
+        else:
+            # Create a "stop" event now that the function has finished executing
+            stop = stop_time_event(stream)
+            self.events[func_symbol][1] = stop
+
+            # Store the input shapes (required for regression) with a placeholder timing value
+            # If there are no tensors in the input, then simply key the timing by "None"
+            # TODO: figure out how to handle "None" tensor operations, or likely constant-time operations like alloc_tensor 
             if len(shapes) == 0:
-                self.timings[func_symbol].append((None, time_diff))
-            # Distinguish the timing by the input shape so that the simulator can 
-            # effectively model a kernel's execution time based on varying input shapes
+                self.timings[func_symbol].append((None, -1))
             else:
-                self.timings[func_symbol].append((shapes, time_diff))
+                self.timings[func_symbol].append((shapes, -1))
+
+    # Gather all of the event timings once the stream has completed all work for the calling function ("forward", "prefill", "decode")
+    def record_timings(self):
+        # TODO: complete
+        pass
+        
+
+# Helper functions for pushing an event onto the CUDA stream for timing purposes
+
+def start_time_event(stream: runtime.cudaStream_t):
+    # Create the "start" event that preceeds a function's execution
+    start: runtime.cudaEvent_t
+    runtime.cudaEventCreate(start)
+
+    # Push the "start" event onto the current stream
+    runtime.cudaEventRecord(start, stream)
+
+    # Return reference to the created "start" event in order to call cudaEventElapsedTime later
+    return start
+
+def stop_time_event(stream: runtime.cudaStream_t):
+    # Create the "stop" event that proceeds a function's execution
+    stop: runtime.cudaEvent_t
+    runtime.cudaEventRecord(stop)
+
+    # Push the "stop" event onto the current stream
+    runtime.cudaEventRecord(stop, stream)
+
+    # Return reference to the created "stop" event in order to call cudaEventElapsedTime later
+    return stop
