@@ -17,9 +17,10 @@ class Profiler:
     start: int
     # keep mapping of functions to timing events in order to get the elapsed timings once all stream operations have finished executing
     # removes synchronization overhead from getting the elapsed timing per kernel, which could impact end-to-end timing accuracy
-    events: dict[str, tuple[runtime.cudaEvent_t, runtime.cudaEvent_t | None]]
+    events: dict[str, list[tuple[Any, runtime.cudaEvent_t, runtime.cudaEvent_t | None]]]
 
     def __init__(self, func_symbols: list[str]):
+        self.events = {func_symbol: [] for func_symbol in func_symbols}
         self.timings = {func_symbol: [] for func_symbol in func_symbols}
 
     # Callable method by VM for runtime instrumentation before and after each "call" operation
@@ -45,24 +46,27 @@ class Profiler:
         if before_run:
             # Create a "start" event before this function executes
             start = start_time_event(stream)
-            self.events[func_symbol] = (start, None)
+            # If there are no tensors in the input, then simply key the timing by "None"
+            # TODO: actually key it
+            self.events[func_symbol].append((None, start, None))
         else:
             # Create a "stop" event now that the function has finished executing
             stop = stop_time_event(stream)
-            self.events[func_symbol][1] = stop
-
-            # Store the input shapes (required for regression) with a placeholder timing value
-            # If there are no tensors in the input, then simply key the timing by "None"
-            # TODO: figure out how to handle "None" tensor operations, or likely constant-time operations like alloc_tensor 
-            if len(shapes) == 0:
-                self.timings[func_symbol].append((None, -1))
-            else:
-                self.timings[func_symbol].append((shapes, -1))
+            # Find the tuple in the list corresponding to the current shape
+            for tup in self.events[func_symbol]:
+                # TODO: figure out how to have multiple shapes
+                if tup[0] == shapes:
+                    # Set the stop event
+                    tup[2] = stop
 
     # Gather all of the event timings once the stream has completed all work for the calling function ("forward", "prefill", "decode")
-    def record_timings(self):
-        # TODO: complete
-        pass
+    def gather_timings(self):
+        # Loop through all of the functions in events
+        for key, recorded_events in self.events.items:
+            # Loop through all of the recorded shapes and their timings
+            for tup in recorded_events:
+                elapsed_time = runtime.cudaEventElapsedTime(tup[1], tup[2])
+                self.timings[key].append((tup[0], elapsed_time))
         
 
 # Helper functions for pushing an event onto the CUDA stream for timing purposes
