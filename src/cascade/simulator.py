@@ -66,7 +66,7 @@ class Simulator:
             self.functions[func_symbol] = func
         self.profiler = Profiler(list(self.functions.keys()))
 
-    def profile(self, func_name: str, inputs, *, executable=None, repeats=1):
+    def profile(self, func_name: str, inputs, *, executable=None, repeats=1, prepare=None, instrument=True):
         # Store the func_name being executed to verify that simulation occurs for the same, profiled function
         self.func_name = func_name
 
@@ -78,20 +78,39 @@ class Simulator:
         self.profiler.device = device
 
         forward = vm[func_name]
+        # Execute a warm-up run
+        args = prepare(vm, inputs) if prepare is not None else inputs
+        forward(*args)
+        device.sync()
+
+        # Start a perf_counter_ns to record the end-to-end timing of function execution
         durations = []
-        for repeat in range(repeats + 1):
-            start = perf_counter_ns()
-            forward(*inputs)
+        for _ in range(repeats):
+            args = prepare(vm, inputs) if prepare is not None else inputs
             device.sync()
-            if repeat:
-                durations.append((perf_counter_ns() - start) / 1e6)
+            start = perf_counter_ns()
+            forward(*args)
+            device.sync()
+            durations.append((perf_counter_ns() - start) / 1e6)
         duration = median(durations)
+
+        if not instrument:
+            return duration
+
+        # Store the end-to-end duration of the function's execution in ms
         self.e2e_timings.append((inputs, duration))
 
+        # Attach the profiler callable to get per-function timing in CUDA events during VM execution
         vm = relax.VirtualMachine(executable, device)
-        vm.set_instrument(self.profiler.__call__)
-        vm[func_name](*inputs)
+        args = prepare(vm, inputs) if prepare is not None else inputs
         device.sync()
+        vm.set_instrument(self.profiler.__call__)
+
+        # Execute the requested function ("forward", "prefill", "decode", etc.) with profiling on
+        vm[func_name](*args)
+        device.sync()
+
+        # Gather the requested timing delta from timestamped "start" and "stop" CUDA events
         self.profiler.gather_timings()
         return duration
 
@@ -103,7 +122,10 @@ class Simulator:
 
         for gv, func in self.model.functions_items():
             if isinstance(func, tirx.Function) and not func.attrs.get("tirx.is_host_func", False):
-                self.stubbed_model[gv] = func.with_body(Evaluate(0)).without_attr("target")
+                # First, swap the body for a stubbed body
+                stub = func.with_body(Evaluate(0))
+                # Second, remove any left-over target attribute that would take precedence over the LLVM target rebuild
+                self.stubbed_model[gv] = stub.without_attr("target")
 
         # Return a rebuilt stubbed_model, now with stubbed_functions and updated targets, for LLVM. Since the input model is 
         # assumed to be pre-optimized and fully-lowered, we set relax_pipeline=None
@@ -140,7 +162,8 @@ class Simulator:
     # learn uses regression to fit a model of the per-kernel timings
     # the function is currently implemented using a ridge regression because dimensions of an input shape
     # may have a correlation in end-to-end performance.
-    def learn(self):
+    def learn(self, *, prepare=None):
+        # Assumes profile() has already been called
         if not self.e2e_timings:
             raise ValueError("missing e2e timings from profiling in order to train e2e regression model")
 
@@ -151,6 +174,7 @@ class Simulator:
                 continue
             reg = Ridge(alpha=1) # default is 1
 
+            # Calls without tensor dimensions use a constant feature.
             shapes, timings = map(list, zip(*list_of_timings))
 
             # Create a list of flattened shape lists across all calls to the function
@@ -179,6 +203,13 @@ class Simulator:
         # Create a VM from the stubbed executable
         device = tvm_tirx.cpu()
         vm = relax.VirtualMachine(self.stubbed_ex, device)
+        setup_vm = relax.VirtualMachine(self.stubbed_ex, device) if prepare is not None else vm
+
+        # Execute a warm-up run using the first inputs present
+        inputs = self.e2e_timings[0][0]
+        args = prepare(setup_vm, inputs) if prepare is not None else inputs
+        vm[self.func_name](*args)
+        device.sync()
 
         # Zip the profiled function inputs and outputs into lists.
         all_inputs, timings = map(list, zip(*self.e2e_timings))
@@ -190,11 +221,14 @@ class Simulator:
         vm.set_instrument(self.__call__)
 
         # For each list of inputs from all recorded inputs, run the VM
+        self.call_timings = []
         for inputs in all_inputs:
-            self.call_timings = []
-            vm[self.func_name](*inputs)
+            args = prepare(setup_vm, inputs) if prepare is not None else inputs
+            vm[self.func_name](*args)
             device.sync()
             vm_kernel_timings.append(self.call_timings)
+            # Clear call_timings for next execution
+            self.call_timings = []
 
         # Train the regression model on the previously profiled e2e timings
         # We ignore the input shapes when running regression because we want our model
@@ -207,7 +241,7 @@ class Simulator:
 # TODO: test tiny lama
 
     # predict returns an end-to-end predicted timing of how long the requested function takes to execute
-    def predict(self, func_name: str, inputs) -> float:
+    def predict(self, func_name: str, inputs, *, prepare=None) -> float:
         if func_name != self.func_name:
             raise ValueError("Predicting performance of different function than profiled")
 
@@ -215,11 +249,20 @@ class Simulator:
         device = tvm_tirx.cpu()
         vm = relax.VirtualMachine(self.stubbed_ex, device)
 
+        # Execute a warm-up run using the specified inputs
+        args = prepare(vm, inputs) if prepare is not None else inputs
+        vm[self.func_name](*args)
+        device.sync()
+
+        args = prepare(vm, inputs) if prepare is not None else inputs
+        # Instrument the VM with this class's callable method for running per-kernel predictions
         vm.set_instrument(self.__call__)
+
+        # Clear any previous recorded call_timings
         self.call_timings = list()
 
         # Run the VM to get per-kernel timings
-        vm[self.func_name](*inputs)
+        vm[self.func_name](*args)
         device.sync()
 
         # Generate an end-to-end prediction using the trained regression model

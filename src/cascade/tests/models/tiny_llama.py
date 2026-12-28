@@ -53,7 +53,8 @@ class LlamaConfig:
 
 
 dev = tvm_tirx.cuda(0)
-target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})  # A100
+target = (tvm_tirx.target.Target.from_device(dev) if dev.exist
+          else tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"}))
 
 
 class RopeMode(enum.IntEnum):
