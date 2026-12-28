@@ -53,7 +53,7 @@ class LlamaConfig:
 
 
 dev = tvm_tirx.cuda(0)
-target = tvm_tirx.target.Target.from_device(dev)
+target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})  # A100
 
 
 class RopeMode(enum.IntEnum):
@@ -327,8 +327,10 @@ def _pipeline(
     return _pipeline
 
 
-ex = tvm.compile(mod, target, relax_pipeline=relax.get_pipeline("opt_llm", target=target))
-vm = relax.VirtualMachine(ex, dev)
+# The importer of this model owns VM creation, KV cache setup and generation.
+# if HAS_GPU:
+#     ex = tvm.compile(mod, target, relax_pipeline=relax.get_pipeline("opt_llm", target=target))
+#     vm = relax.VirtualMachine(ex, dev)
 
 
 IS_IN_CI = os.getenv("CI", "") == "true"
@@ -336,72 +338,74 @@ IS_IN_CI = os.getenv("CI", "") == "true"
 HF_WEIGHT_PATH = Path("/opt/tinyllama")
 
 
-if not IS_IN_CI:
-    import numpy as np
-    import safetensors.torch
-    import torch
+# The importer of this model owns VM creation, KV cache setup and generation.
+# if not IS_IN_CI:
+#     import numpy as np
+#     import safetensors.torch
+#     import torch
 
-    if HF_WEIGHT_PATH is None or not HF_WEIGHT_PATH.exists():
-        raise ValueError("Please set the HF_WEIGHT_PATH to the path of the pre-trained weights.")
-
-
-    param_dict = safetensors.torch.load_file(HF_WEIGHT_PATH / "model.safetensors", device="cpu")
-
-    param_dict = {
-        k: v.half().numpy() if v.dtype == torch.bfloat16 else v.numpy()
-        for k, v in param_dict.items()
-    }
-
-    named_params = dict(named_params)
-    for i in range(model_config.num_hidden_layers):
-
-        attn = f"model.layers.{i}.self_attn"
-        param_dict[f"{attn}.qkv_proj.weight"] = np.concatenate(
-            [
-                param_dict.pop(f"{attn}.q_proj.weight"),
-                param_dict.pop(f"{attn}.k_proj.weight"),
-                param_dict.pop(f"{attn}.v_proj.weight"),
-            ],
-            axis=0,
-        )
-
-        mlp = f"model.layers.{i}.mlp"
-        param_dict[f"{mlp}.gate_up_proj.weight"] = np.concatenate(
-            [
-                param_dict.pop(f"{mlp}.gate_proj.weight"),
-                param_dict.pop(f"{mlp}.up_proj.weight"),
-            ],
-            axis=0,
-        )
+#     if HF_WEIGHT_PATH is None or not HF_WEIGHT_PATH.exists():
+#         raise ValueError("Please set the HF_WEIGHT_PATH to the path of the pre-trained weights.")
 
 
-    params = [
-        tvm_tirx.runtime.tensor(param_dict[k].astype("float16"), device=dev)
-        for k in named_params.keys()
-    ]
+#     param_dict = safetensors.torch.load_file(HF_WEIGHT_PATH / "model.safetensors", device="cpu")
+
+#     param_dict = {
+#         k: v.half().numpy() if v.dtype == torch.bfloat16 else v.numpy()
+#         for k, v in param_dict.items()
+#     }
+
+#     named_params = dict(named_params)
+#     for i in range(model_config.num_hidden_layers):
+
+#         attn = f"model.layers.{i}.self_attn"
+#         param_dict[f"{attn}.qkv_proj.weight"] = np.concatenate(
+#             [
+#                 param_dict.pop(f"{attn}.q_proj.weight"),
+#                 param_dict.pop(f"{attn}.k_proj.weight"),
+#                 param_dict.pop(f"{attn}.v_proj.weight"),
+#             ],
+#             axis=0,
+#         )
+
+#         mlp = f"model.layers.{i}.mlp"
+#         param_dict[f"{mlp}.gate_up_proj.weight"] = np.concatenate(
+#             [
+#                 param_dict.pop(f"{mlp}.gate_proj.weight"),
+#                 param_dict.pop(f"{mlp}.up_proj.weight"),
+#             ],
+#             axis=0,
+#         )
 
 
-if not IS_IN_CI:
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(HF_WEIGHT_PATH)
-    messages = [
-        {"role": "user", "content": "What's your name?"},
-    ]
-    prompt = tokenizer.apply_chat_template(messages)
-    input_len = len(prompt)
+#     params = [
+#         tvm_tirx.runtime.tensor(param_dict[k].astype("float16"), device=dev)
+#         for k in named_params.keys()
+#     ]
 
 
-    tokens = tvm_tirx.runtime.tensor(np.array(prompt).astype("int32"), device=dev)
+# if not IS_IN_CI:
+#     from transformers import AutoTokenizer
+
+#     tokenizer = AutoTokenizer.from_pretrained(HF_WEIGHT_PATH)
+#     messages = [
+#         {"role": "user", "content": "What's your name?"},
+#     ]
+#     prompt = tokenizer.apply_chat_template(messages)
+#     input_len = len(prompt)
 
 
-if not IS_IN_CI:
-    kv_cache = vm["create_tir_paged_kv_cache"](
-        Shape([1]),
-        Shape([2048]),
-        Shape([2048]),
-        Shape([16]),
-    )
+#     tokens = tvm_tirx.runtime.tensor(np.array(prompt).astype("int32"), device=dev)
+
+
+# The importer of this model owns VM creation, KV cache setup and generation.
+# if not IS_IN_CI and HAS_GPU:
+#     kv_cache = vm["create_tir_paged_kv_cache"](
+#         Shape([1]),
+#         Shape([2048]),
+#         Shape([2048]),
+#         Shape([16]),
+#     )
 
 
 nd_view_func = tvm_ffi.get_global_func("vm.builtin.reshape")
@@ -419,13 +423,14 @@ begin_forward_func = tvm_ffi.get_global_func("vm.builtin.kv_state_begin_forward"
 end_forward_func = tvm_ffi.get_global_func("vm.builtin.kv_state_end_forward")
 
 
-if not IS_IN_CI:
-    seq_id = 0
-    add_sequence_func(kv_cache, seq_id)
-    hidden_states = embed(tokens, params)
-    begin_forward_func(kv_cache, Shape([seq_id]), Shape([input_len]))
-    logits, kv_cache = vm["prefill"](hidden_states, kv_cache, params)
-    end_forward_func(kv_cache)
+# The importer of this model owns VM creation, KV cache setup and generation.
+# if not IS_IN_CI and HAS_GPU:
+#     seq_id = 0
+#     add_sequence_func(kv_cache, seq_id)
+#     hidden_states = embed(tokens, params)
+#     begin_forward_func(kv_cache, Shape([seq_id]), Shape([input_len]))
+#     logits, kv_cache = vm["prefill"](hidden_states, kv_cache, params)
+#     end_forward_func(kv_cache)
 
 
 def sample_token(logits):
@@ -433,22 +438,23 @@ def sample_token(logits):
     return np.argmax(logits_np)
 
 
-if not IS_IN_CI:
-    last_token = sample_token(logits)
-    output_tokens = [last_token]
+# The importer of this model owns VM creation, KV cache setup and generation.
+# if not IS_IN_CI and HAS_GPU:
+#     last_token = sample_token(logits)
+#     output_tokens = [last_token]
 
 
-if not IS_IN_CI:
-    print("The generated token:")
+# if not IS_IN_CI and HAS_GPU:
+#     print("The generated token:")
 
-    while last_token != tokenizer.eos_token_id:
-        tokens = tvm_tirx.runtime.tensor(np.array([last_token]).astype("int32"), device=dev)
-        hidden_states = embed(tokens, params)
-        begin_forward_func(kv_cache, Shape([seq_id]), Shape([1]))
-        logits, kv_cache = vm["decode"](hidden_states, kv_cache, params)
+#     while last_token != tokenizer.eos_token_id:
+#         tokens = tvm_tirx.runtime.tensor(np.array([last_token]).astype("int32"), device=dev)
+#         hidden_states = embed(tokens, params)
+#         begin_forward_func(kv_cache, Shape([seq_id]), Shape([1]))
+#         logits, kv_cache = vm["decode"](hidden_states, kv_cache, params)
 
-        end_forward_func(kv_cache)
-        last_token = sample_token(logits)
-        output_tokens.append(last_token)
+#         end_forward_func(kv_cache)
+#         last_token = sample_token(logits)
+#         output_tokens.append(last_token)
 
-    print(tokenizer.decode(output_tokens))
+#     print(tokenizer.decode(output_tokens))

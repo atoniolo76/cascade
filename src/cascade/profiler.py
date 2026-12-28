@@ -24,6 +24,8 @@ class Profiler:
 
     def __init__(self, func_symbols: list[str]):
         self.func_symbols = func_symbols
+        self.device = None
+        self.start = 0
         self.events = {func_symbol: [] for func_symbol in func_symbols}
         self.timings = {func_symbol: [] for func_symbol in func_symbols}
 
@@ -37,13 +39,13 @@ class Profiler:
             return VMInstrumentReturnKind.NO_OP
 
         # Get the current CUDA stream
-        stream = tvm_ffi.get_raw_stream(self.device)      
+        stream = tvm_ffi.get_raw_stream(self.device)
 
         if before_run:
             shapes = [tuple(arg.shape) for arg in args if isinstance(arg, tvm.runtime.Tensor)]
             # Create a "start" event before this function executes
             start = start_time_event(stream)
-            self.events[func_symbol].append((shapes, start, None))
+            self.events[func_symbol].append([shapes, start, None])
         else:
             # Create a "stop" event now that the function has finished executing
             stop = stop_time_event(stream)
@@ -53,34 +55,44 @@ class Profiler:
 
     # Gather all of the event timings once the stream has completed all work for the calling function ("forward", "prefill", "decode")
     def gather_timings(self):
-        for func_symbol, events_stack in self.events.items:
+        for func_symbol, events_stack in self.events.items():
             # Pop off event tuples and calculate the per-kernel timing while the events stack is non-empty
             while events_stack:
                 input_shape, start, stop = events_stack.pop()
-                elapsed_time = runtime.cudaEventElapsedTime(start, stop)
+                (err,) = runtime.cudaEventSynchronize(stop)
+                if err != runtime.cudaError_t.cudaSuccess:
+                    raise RuntimeError(f"cudaEventSynchronize failed: {err}")
+                err, elapsed_time = runtime.cudaEventElapsedTime(start, stop)
+                if err != runtime.cudaError_t.cudaSuccess:
+                    raise RuntimeError(f"cudaEventElapsedTime failed: {err}")
                 self.timings[func_symbol].append((input_shape, elapsed_time))
-        
 
 # Helper functions for pushing an event onto the CUDA stream for timing purposes
 
 def start_time_event(stream: runtime.cudaStream_t):
     # Create the "start" event that preceeds a function's execution
-    start: runtime.cudaEvent_t
-    runtime.cudaEventCreate(start)
+    err, start = runtime.cudaEventCreate()
+    if err != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaEventCreate failed: {err}")
 
     # Push the "start" event onto the current stream
-    runtime.cudaEventRecord(start, stream)
+    (err,) = runtime.cudaEventRecord(start, stream)
+    if err != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaEventRecord failed: {err}")
 
     # Return reference to the created "start" event in order to call cudaEventElapsedTime later
     return start
 
 def stop_time_event(stream: runtime.cudaStream_t):
     # Create the "stop" event that proceeds a function's execution
-    stop: runtime.cudaEvent_t
-    runtime.cudaEventRecord(stop)
+    err, stop = runtime.cudaEventCreate()
+    if err != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaEventCreate failed: {err}")
 
     # Push the "stop" event onto the current stream
-    runtime.cudaEventRecord(stop, stream)
+    (err,) = runtime.cudaEventRecord(stop, stream)
+    if err != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaEventRecord failed: {err}")
 
     # Return reference to the created "stop" event in order to call cudaEventElapsedTime later
     return stop

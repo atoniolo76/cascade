@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import Any
 from cascade.profiler import Profiler
@@ -5,8 +7,9 @@ from tvm_tirx.ir import IRModule, BaseFunc
 from tvm_tirx.target import Target
 from sklearn.base import BaseEstimator
 from sklearn.linear_model import Ridge
-from tvm import relax, runtime, tirx
-from tvm.runtime import Executable
+from tvm import relax, runtime
+from tvm_tirx import tirx
+Executable = Any  # tvm.runtime.Executable is not exported by all TVM builds
 from time import perf_counter_ns
 from tvm.relax import VMInstrumentReturnKind
 import time
@@ -46,6 +49,9 @@ class Simulator:
     def __init__(self, model: IRModule, hardware: Target, simulate_delay: bool = False):
         self.model = model
         self.hardware = hardware
+        self.simulate_delay = simulate_delay
+        self.stubbed_model = None
+        self.call_timings = list()
         self.functions = dict()
         self.regressions = dict()
         self.e2e_timings = list()
@@ -54,34 +60,35 @@ class Simulator:
             # A function has exclusively a global_symbol or name_hint, so names are unique during profiling
             func_symbol = func.attrs.get("global_symbol") or gv.name_hint
             self.functions[func_symbol] = func
-            self.timings[func_symbol] = list()
         self.profiler = Profiler(list(self.functions.keys()))
 
     def profile(self, func_name: str, inputs):
         # Store the func_name being executed to verify that simulation occurs for the same, profiled function
         self.func_name = func_name
 
-        ex = tvm.compile(self.model, self.target)
+        # The model is assumed to be pre-optimized and fully lowered, so skip the default Relax pipeline
+        ex = tvm.compile(self.model, self.hardware, relax_pipeline=None)
         device = tvm_tirx.cuda()
         vm = relax.VirtualMachine(ex, device)
+        self.profiler.device = device
 
         # Execute a warm-up run
-        vm[func_name](inputs)
+        vm[func_name](*inputs)
         device.sync()
         
         # Start a perf_counter_ns to record the end-to-end timing of function execution
         start = perf_counter_ns()
-        vm[func_name](inputs)
+        vm[func_name](*inputs)
         device.sync()
 
         # Store the end-to-end duration of the function's execution in ms
-        self.e2e_timings.append(inputs, ((perf_counter_ns() - start) / 1000000))
+        self.e2e_timings.append((inputs, (perf_counter_ns() - start) / 1000000))
 
         # Attach the profiler callable to get per-function timing in CUDA events during VM execution
         vm.set_instrument(self.profiler.__call__)
 
         # Execute the requested function ("forward", "prefill", "decode", etc.) with profiling on
-        call_output = vm[func_name](inputs)
+        call_output = vm[func_name](*inputs)
         device.sync()
 
         # Gather the requested timing delta from timestamped "start" and "stop" CUDA events
@@ -124,11 +131,11 @@ class Simulator:
             shapes = [tuple(t.shape) for t in tensors]
 
             # Get end-to-end prediction of function duration
-            timing = self.regressions[func_symbol].predict(shapes)
+            timing = float(self.regressions[func_symbol].predict([[float(dim) for shape in shapes for dim in shape]])[0])
 
             # Optionally simulate delay if toggled on
             if self.simulate_delay:
-                time.delay(timing)
+                time.sleep(timing / 1000)
 
             # Add the time of the call to call_timings
             self.call_timings.append(timing)
@@ -140,16 +147,29 @@ class Simulator:
         # Assumes profile() has already been called
 
         # Take the kernel timings and model them using scikit-learn
-        for fcn_name, list_of_timings in self.profiler.timings:
+        for fcn_name, list_of_timings in self.profiler.timings.items():
+            # Functions that were never executed during profiling have nothing to model
+            if not list_of_timings:
+                continue
             reg = Ridge(alpha=1) # default is 1
 
             # TODO: handle modeling non-tensor input functions like alloc_tensor. right now the input is an empty list
-            # TODO: does this handle the shapes and timings as one input/output pair?
-            shapes, timings = map(list, zip(*self.profiler.timings))
+            shapes, timings = map(list, zip(*list_of_timings))
 
-            if None in shapes:
-                ValueError("Cannot model functions without tensor inputs")
-            reg.fit(shapes, timings)
+            # Create a list of flattened shape lists across all calls to the function
+            calls_flattened_shapes = list()
+            # Flatten the input shapes for regression
+            for call_shapes in shapes:
+                # Create flattened shapes list for this particular call's input shapes
+                flattened_shapes = list()
+                for shape in call_shapes:
+                    for dim in shape:
+                        flattened_shapes.append(float(dim))
+                calls_flattened_shapes.append(flattened_shapes)
+
+
+            # Fit the regression model across all calls' input shapes and corresponding timings
+            reg.fit(calls_flattened_shapes, timings)
 
             # Store the regression
             self.regressions[fcn_name] = reg
@@ -166,7 +186,7 @@ class Simulator:
         # Execute a warm-up run using the first inputs present
         if len(self.e2e_timings) == 0:
             ValueError("missing e2e timings from profiling in order to train e2e regression model")
-        vm[self.func_name](self.e2e_timings[0])
+        vm[self.func_name](*self.e2e_timings[0][0])
         device.sync()
 
         # Zip the profiled function inputs and outputs into lists.
@@ -180,7 +200,7 @@ class Simulator:
 
         # For each list of inputs from all recorded inputs, run the VM
         for inputs in all_inputs:
-            vm[self.func_name](inputs)
+            vm[self.func_name](*inputs)
             device.sync()
             vm_kernel_timings.append(self.call_timings)
             # Clear call_timings for next execution
@@ -206,7 +226,7 @@ class Simulator:
         vm = relax.VirtualMachine(self.stubbed_ex, device)
 
         # Execute a warm-up run using the specified inputs
-        vm[self.func_name](inputs)
+        vm[self.func_name](*inputs)
         device.sync()
 
         # Instrument the VM with this class's callable method for running per-kernel predictions
@@ -216,8 +236,8 @@ class Simulator:
         self.call_timings = list()
 
         # Run the VM to get per-kernel timings
-        vm[self.func_name](inputs)
+        vm[self.func_name](*inputs)
         device.sync()
 
         # Generate an end-to-end prediction using the trained regression model
-        return self.e2e_reg.predict(self.call_timings)
+        return float(self.e2e_reg.predict([self.call_timings])[0])
