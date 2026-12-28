@@ -6,20 +6,24 @@ import tvm
 import tvm_ffi
 import tvm_tirx
 from time import perf_counter_ns
+from collections import deque
 
 @dataclass
 class Profiler:
     # maps function names to lists of tuples containing an input shape (any) and the runtime duration in ms (float)
     timings: dict[str, list[tuple[Any, float]]]
+    # store the list of func_symbols
+    func_symbols: list[str]
     # holds a handle to the CUDA device being profiled (used for getting the RelaxVM's CUDA stream context)
     device: tvm_tirx.cuda
     # marks current start time in between instrument calls
     start: int
     # keep mapping of functions to timing events in order to get the elapsed timings once all stream operations have finished executing
     # removes synchronization overhead from getting the elapsed timing per kernel, which could impact end-to-end timing accuracy
-    events: dict[str, list[tuple[Any, runtime.cudaEvent_t, runtime.cudaEvent_t | None]]]
+    events: dict[str, deque[tuple[Any, runtime.cudaEvent_t, runtime.cudaEvent_t | None]]]
 
     def __init__(self, func_symbols: list[str]):
+        self.func_symbols = func_symbols
         self.events = {func_symbol: [] for func_symbol in func_symbols}
         self.timings = {func_symbol: [] for func_symbol in func_symbols}
 
@@ -32,41 +36,29 @@ class Profiler:
         if func_symbol not in self.timings:
             return VMInstrumentReturnKind.NO_OP
 
-        tensors = []
-        for arg in args:
-            if isinstance(arg, tvm.runtime.Tensor):
-                tensors.append(arg) 
-
-        # Distinguish using a list of input shapes across all Tensor inputs
-        shapes = [tuple(t.shape) for t in tensors]
-
         # Get the current CUDA stream
         stream = tvm_ffi.get_raw_stream(self.device)      
 
         if before_run:
+            shapes = [tuple(arg.shape) for arg in args if isinstance(arg, tvm.runtime.Tensor)]
             # Create a "start" event before this function executes
             start = start_time_event(stream)
-            # If there are no tensors in the input, then simply key the timing by "None"
-            # TODO: actually key it
-            self.events[func_symbol].append((None, start, None))
+            self.events[func_symbol].append((shapes, start, None))
         else:
             # Create a "stop" event now that the function has finished executing
             stop = stop_time_event(stream)
-            # Find the tuple in the list corresponding to the current shape
-            for tup in self.events[func_symbol]:
-                # TODO: figure out how to have multiple shapes
-                if tup[0] == shapes:
-                    # Set the stop event
-                    tup[2] = stop
+
+            # Get the most recently added tuple from the top of the events stack for this particular function and set the "stop" event
+            self.events[func_symbol][-1][2] = stop
 
     # Gather all of the event timings once the stream has completed all work for the calling function ("forward", "prefill", "decode")
     def gather_timings(self):
-        # Loop through all of the functions in events
-        for key, recorded_events in self.events.items:
-            # Loop through all of the recorded shapes and their timings
-            for tup in recorded_events:
-                elapsed_time = runtime.cudaEventElapsedTime(tup[1], tup[2])
-                self.timings[key].append((tup[0], elapsed_time))
+        for func_symbol, events_stack in self.events.items:
+            # Pop off event tuples and calculate the per-kernel timing while the events stack is non-empty
+            while events_stack:
+                input_shape, start, stop = events_stack.pop()
+                elapsed_time = runtime.cudaEventElapsedTime(start, stop)
+                self.timings[func_symbol].append((input_shape, elapsed_time))
         
 
 # Helper functions for pushing an event onto the CUDA stream for timing purposes

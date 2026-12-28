@@ -143,9 +143,9 @@ class Simulator:
         for fcn_name, list_of_timings in self.profiler.timings:
             reg = Ridge(alpha=1) # default is 1
 
-            # TODO: handle modeling non-tensor input functions like alloc_tensor
+            # TODO: handle modeling non-tensor input functions like alloc_tensor. right now the input is an empty list
             # TODO: does this handle the shapes and timings as one input/output pair?
-            shapes, timings = map(list, zip(self.profiler.timings))
+            shapes, timings = map(list, zip(*self.profiler.timings))
 
             if None in shapes:
                 ValueError("Cannot model functions without tensor inputs")
