@@ -2,7 +2,6 @@ from dataclasses import dataclass
 from typing import Any
 from tvm.relax import VMInstrumentReturnKind
 from cuda.bindings import runtime
-import tvm
 import tvm_ffi
 import tvm_tirx
 from time import perf_counter_ns
@@ -39,10 +38,10 @@ class Profiler:
             return VMInstrumentReturnKind.NO_OP
 
         # Get the current CUDA stream
-        stream = tvm_ffi.get_raw_stream(self.device)
+        stream = runtime.cudaStream_t(tvm_ffi.get_raw_stream(self.device))
 
         if before_run:
-            shapes = [tuple(arg.shape) for arg in args if isinstance(arg, tvm.runtime.Tensor)]
+            shapes = [tuple(arg.shape) for arg in args if isinstance(arg, tvm_tirx.runtime.Tensor)]
             # Create a "start" event before this function executes
             start = start_time_event(stream)
             self.events[func_symbol].append([shapes, start, None])
@@ -66,6 +65,10 @@ class Profiler:
                 if err != runtime.cudaError_t.cudaSuccess:
                     raise RuntimeError(f"cudaEventElapsedTime failed: {err}")
                 self.timings[func_symbol].append((input_shape, elapsed_time))
+                for event in (start, stop):
+                    (err,) = runtime.cudaEventDestroy(event)
+                    if err != runtime.cudaError_t.cudaSuccess:
+                        raise RuntimeError(f"cudaEventDestroy failed: {err}")
 
 # Helper functions for pushing an event onto the CUDA stream for timing purposes
 
