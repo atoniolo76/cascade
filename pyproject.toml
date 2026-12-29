@@ -13,10 +13,8 @@ dependencies = [
     "cuda-bindings>=13.5.1 ; sys_platform == 'linux'",
     "modal>=1.7.1",
     "scikit-learn>=1.10.0",
+    "seaborn>=0.13.2",
 ]
-
-[project.scripts]
-cascade = "cascade:main"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15.0"]
