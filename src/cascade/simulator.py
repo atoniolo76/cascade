@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import median
 from typing import Any
 from cascade.profiler import Profiler
 from tvm_tirx.ir import IRModule, BaseFunc
@@ -71,6 +72,8 @@ class Simulator:
         input_shapes: list[tuple],
         executable=None,
         params: Any | None = None,
+        *,
+        repeats: int = 1,
     ):
         # Store the func_name being executed to verify that simulation occurs for the same, profiled function
         self.func_name = func_name
@@ -89,12 +92,15 @@ class Simulator:
         device.sync()
         
         # Start a perf_counter_ns to record the end-to-end timing of function execution
-        start = perf_counter_ns()
-        vm[func_name](*call_args)
-        device.sync()
+        durations = []
+        for _ in range(repeats):
+            start = perf_counter_ns()
+            vm[func_name](*call_args)
+            device.sync()
+            durations.append((perf_counter_ns() - start) / 1e6)
 
-        # Store the end-to-end duration of the function's execution in ms
-        duration = (perf_counter_ns() - start) / 1e6
+        # Store the median end-to-end duration of the function's execution in ms
+        duration = median(durations)
         self.e2e_timings.append((input_shapes, duration))
 
         # Attach the profiler callable to get per-function timing in CUDA events during VM execution
@@ -207,7 +213,7 @@ class Simulator:
             # Store the regression
             self.regressions[fcn_name] = reg
 
-        e2e_reg = Ridge(alpha=1)
+        e2e_reg = make_pipeline(StandardScaler(), Ridge(alpha=1))
 
         # Stub the module for simulation
         self.stubbed_ex = self.stub_module()
