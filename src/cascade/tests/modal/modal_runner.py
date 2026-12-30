@@ -106,15 +106,24 @@ cuda_image = _configure_image(
 ).add_local_python_source("cascade")
 
 @app.function(image=cuda_image, gpu="A100-80GB", cpu=8, memory=8192, timeout=3600)
-def profile_model(model: IRModule, hardware: Target, func_name: str, train: dict, test: dict, param_specs: list):
+def profile_model(
+    model: IRModule,
+    hardware: Target,
+    func_name: str,
+    train: dict,
+    test: dict,
+    param_specs: list,
+):
     import numpy as np
     import tvm
     import tvm_tirx
     from cascade.simulator import Simulator
 
     gpu = tvm_tirx.cuda(0)
-    params = [tvm_tirx.runtime.tensor(np.zeros(shape, dtype=dtype), device=gpu)
-              for shape, dtype in param_specs]
+    params = [
+        tvm_tirx.runtime.tensor(np.zeros(shape, dtype=dtype), device=gpu)
+        for shape, dtype in param_specs
+    ]
     executable = tvm.compile(model, hardware, relax_pipeline=None)
 
     # Create separate Simulator objects to generate profiling data for training and store e2e held-out timings
@@ -122,14 +131,16 @@ def profile_model(model: IRModule, hardware: Target, func_name: str, train: dict
     held_out = Simulator(model, hardware)
 
     # Loop over all training samples and profile the function
-    for tokens in train.values():
-        inputs = tvm_tirx.runtime.tensor(tokens, device=gpu), params
-        training.profile(func_name, inputs, executable=executable)
+    for input_shape in train.values():
+        training.profile(
+            func_name, input_shape, executable=executable, params=params
+        )
 
     # Loop over all held-out samples and profile the function to generate e2e timings for accuracy comparison
-    for tokens in test.values():
-        inputs = tvm_tirx.runtime.tensor(tokens, device=gpu), params
-        held_out.profile(func_name, inputs, executable=executable)
+    for input_shape in test.values():
+        held_out.profile(
+            func_name, input_shape, executable=executable, params=params
+        )
 
     return training, held_out
 
@@ -146,7 +157,6 @@ def run_on_cpu():
     import io
 
     import matplotlib.pyplot as plt
-    import numpy as np
     import pandas as pd
     import seaborn
     import tvm
@@ -155,16 +165,17 @@ def run_on_cpu():
     with contextlib.redirect_stdout(io.StringIO()):
         from cascade.tests.models import tiny_llama
 
-    dev = tvm_tirx.cpu(0)
-    param_specs = [([int(d) for d in param.shape], str(param.dtype))
-                   for _, param in tiny_llama.named_params]
-    # The simulator host has no GPU and never runs real kernels, so parameters are zero-filled placeholders
-    # (the VM only checks their shapes and dtypes); no weights are loaded.
-    params = [tvm_tirx.runtime.empty(shape, dtype=dtype, device=dev)
-              for shape, dtype in param_specs]
+    param_specs = [
+        ([int(dim) for dim in param.shape], str(param.dtype))
+        for _, param in tiny_llama.named_params
+    ]
+    cpu = tvm_tirx.cpu(0)
+    params = [
+        tvm_tirx.runtime.empty(shape, dtype=dtype, device=cpu)
+        for shape, dtype in param_specs
+    ]
 
     target = tiny_llama.target
-    vocab = tiny_llama.model_config.vocab_size
     model = tiny_llama.mod.clone()
     embed = model.get_global_var("embed")
 
@@ -179,44 +190,32 @@ def run_on_cpu():
 
     print("Beginning GPU profiling", flush=True)
 
-    # Fuzz inputs with varying token numbers for profiling of embedding layer
+    # Profile varying input lengths using shapes only; Simulator materializes inputs.
     train_lengths = (1, 50, 100, 256, 768, 2047)
     test_lengths = (16, 96, 128, 512, 1024, 1536)
-    rng = np.random.default_rng(0)
-    # For each prompt length, generate a list of random integer values within the model's vocabulary size
-    train = {}
-    for length in train_lengths:
-        train[length] = rng.integers(0, vocab, size=length, dtype=np.int32)
-    test = {}
-    for length in test_lengths:
-        test[length] = rng.integers(0, vocab, size=length, dtype=np.int32)
+    train = {length: [(length,)] for length in train_lengths}
+    test = {length: [(length,)] for length in test_lengths}
 
     # Run the profiler via a GPU Modal function on the training and test data
-    training, held_out = profile_model.remote(model, target, "embed", train, test, param_specs)
-
-    inputs = {}
-    for length, tokens in train.items():
-        inputs[length] = (tvm_tirx.runtime.tensor(tokens, device=dev), params)
-    for length, tokens in test.items():
-        inputs[length] = (tvm_tirx.runtime.tensor(tokens, device=dev), params)
+    training, held_out = profile_model.remote(
+        model, target, "embed", train, test, param_specs
+    )
 
     print("Beginning regression model training", flush=True)
 
     # Run the training recipe for fitting regression models on per-kernel timings and 
     # whole function exection
-    training.learn()
+    training.learn(params=params)
 
     rows = []
     # Run predict() function on training inputs and compare to e2e timings from profiling
-    for func_input_shape, measured_e2e_time in training.e2e_timings:
-        length = int(func_input_shape[0].shape[0])
-        predicted = training.predict("embed", inputs[length])
+    for input_shape, measured_e2e_time in training.e2e_timings:
+        predicted = training.predict("embed", input_shape, params=params)
         rows.append(("train", measured_e2e_time, predicted))
 
     # Run predict() function on held-out inputs and compare to uninstrumented e2e timings
-    for func_input_shape, measured_e2e_time in held_out.e2e_timings:
-        length = int(func_input_shape[0].shape[0])
-        predicted = training.predict("embed", inputs[length])
+    for input_shape, measured_e2e_time in held_out.e2e_timings:
+        predicted = training.predict("embed", input_shape, params=params)
         rows.append(("test", measured_e2e_time, predicted))
 
     # Render results in a scatterplot

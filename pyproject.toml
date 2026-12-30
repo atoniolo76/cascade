@@ -12,6 +12,7 @@ dependencies = [
     "apache-tvm-tirx>=0.1.0",
     "cuda-bindings>=13.5.1 ; sys_platform == 'linux'",
     "modal>=1.7.1",
+    "numpy>=2.5.5",
     "scikit-learn>=1.10.0",
     "seaborn>=0.13.2",
 ]

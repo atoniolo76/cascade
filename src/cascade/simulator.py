@@ -18,7 +18,7 @@ from tvm.relax import VMInstrumentReturnKind
 import time
 import tvm
 import tvm_tirx
-
+import numpy as np
 
 @dataclass
 class Simulator:
@@ -65,7 +65,13 @@ class Simulator:
             self.functions[func_symbol] = func
         self.profiler = Profiler(list(self.functions.keys()))
 
-    def profile(self, func_name: str, inputs, *, executable=None):
+    def profile(
+        self,
+        func_name: str,
+        input_shapes: list[tuple],
+        executable=None,
+        params: Any | None = None,
+    ):
         # Store the func_name being executed to verify that simulation occurs for the same, profiled function
         self.func_name = func_name
 
@@ -76,24 +82,26 @@ class Simulator:
         vm = relax.VirtualMachine(executable, device)
         self.profiler.device = device
 
+        call_args = self.materialize_inputs(func_name, device, input_shapes, params)
+
         # Execute a warm-up run
-        vm[func_name](*inputs)
+        vm[func_name](*call_args)
         device.sync()
         
         # Start a perf_counter_ns to record the end-to-end timing of function execution
         start = perf_counter_ns()
-        vm[func_name](*inputs)
+        vm[func_name](*call_args)
         device.sync()
 
         # Store the end-to-end duration of the function's execution in ms
         duration = (perf_counter_ns() - start) / 1e6
-        self.e2e_timings.append((inputs, duration))
+        self.e2e_timings.append((input_shapes, duration))
 
         # Attach the profiler callable to get per-function timing in CUDA events during VM execution
         vm.set_instrument(self.profiler.__call__)
 
         # Execute the requested function ("forward", "prefill", "decode", etc.) with profiling on
-        call_output = vm[func_name](*inputs)
+        call_output = vm[func_name](*call_args)
         device.sync()
 
         # Gather the requested timing delta from timestamped "start" and "stop" CUDA events
@@ -150,7 +158,7 @@ class Simulator:
                         flattened_shapes.append(float(dim))
 
             # Get end-to-end prediction of function duration
-            timing = float(self.regressions[func_symbol].predict(flattened_shapes)[0])
+            timing = float(self.regressions[func_symbol].predict([flattened_shapes])[0])
 
             # Optionally simulate delay if toggled on
             if self.simulate_delay:
@@ -161,8 +169,8 @@ class Simulator:
     
     # learn uses regression to fit a model of the per-kernel timings
     # the function is currently implemented using a ridge regression because dimensions of an input shape
-    # may have a correlation in end-to-end performance.
-    def learn(self):
+    # may have a correlation with end-to-end performance.
+    def learn(self, params: Any | None = None):
         # Require that profile() has already been executed and added e2e timings
         if not self.e2e_timings:
             raise ValueError("missing e2e timings to train regression model")
@@ -210,12 +218,16 @@ class Simulator:
 
         # Execute a warm-up run using the first inputs present
         if len(self.e2e_timings) == 0:
-            ValueError("missing e2e timings from profiling in order to train e2e regression model")
-        vm[self.func_name](*self.e2e_timings[0][0])
+            raise ValueError("missing e2e timings from profiling in order to train e2e regression model")
+        warmup_input_shapes = self.e2e_timings[0][0]
+        call_args = self.materialize_inputs(
+            self.func_name, device, warmup_input_shapes, params
+        )
+        vm[self.func_name](*call_args)
         device.sync()
 
         # Zip the profiled function inputs and outputs into lists.
-        all_inputs, timings = map(list, zip(*self.e2e_timings))
+        all_input_shapes, timings = map(list, zip(*self.e2e_timings))
 
         # Create an output array to contain lists of the per-kernel timings
         vm_kernel_timings = list()
@@ -223,10 +235,13 @@ class Simulator:
         # Instrument the VM with this class's callable method for running per-kernel predictions
         vm.set_instrument(self.__call__)
 
-        # For each list of inputs from all recorded inputs, run the VM
-        for inputs in all_inputs:
+        # Materialize each sample's inputs and run the VM.
+        for input_shapes in all_input_shapes:
             self.call_timings = []
-            vm[self.func_name](*inputs)
+            call_args = self.materialize_inputs(
+                self.func_name, device, input_shapes, params
+            )
+            vm[self.func_name](*call_args)
             device.sync()
             vm_kernel_timings.append(self.call_timings)
 
@@ -238,19 +253,20 @@ class Simulator:
 
         self.e2e_reg = e2e_reg
 
-# TODO: test tiny lama
-
     # predict returns an end-to-end predicted timing of how long the requested function takes to execute
-    def predict(self, func_name: str, inputs) -> float:
+    def predict(self, func_name: str, input_shapes: list[tuple], params: Any | None = None) -> float:
         if func_name != self.func_name:
             raise ValueError("Predicting performance of different function than profiled")
 
-        # Create a VM from the stubbed executable
+        # Create the CPU device for simulation
         device = tvm_tirx.cpu()
+
+        # Create a VM from the stubbed executable
         vm = relax.VirtualMachine(self.stubbed_ex, device)
 
         # Execute a warm-up run using the specified inputs
-        vm[self.func_name](*inputs)
+        call_args = self.materialize_inputs(func_name, device, input_shapes, params)
+        vm[self.func_name](*call_args)
         device.sync()
 
         # Instrument the VM with this class's callable method for running per-kernel predictions
@@ -260,8 +276,52 @@ class Simulator:
         self.call_timings = list()
 
         # Run the VM to get per-kernel timings
-        vm[self.func_name](*inputs)
+        vm[self.func_name](*call_args)
         device.sync()
 
         # Generate an end-to-end prediction using the trained regression model
         return float(self.e2e_reg.predict([self.call_timings])[0])
+
+    # Helper to generate zeroed runtime tensors from input shapes and model parameters (params)
+    def materialize_inputs(self, func_name: str, device, input_shapes: list[tuple], params: Any | None = None) -> list:
+        # Get the func from the IR module
+        func = self.model[func_name]
+
+        # Create variable for holding the current datatype of each tensor argument
+        dtype: str
+
+        # Create predicate function for checking whether an argument is a tensor depending on whether func is a Relax or TIRx function
+        def is_tensor(func, func_arg):
+            if isinstance(func, tirx.Function):
+                return tvm_tirx.tirx.is_tensor_var(func_arg)
+            elif isinstance(func, relax.Function):
+                return isinstance(func_arg.ty, relax.TensorType)
+            else:
+                raise ValueError("function is not a TIRx or Relax function so cannot materialize inputs")
+
+        # Check that the number of input shapes matches the number of function parameters minus the model's parameters
+        if params is not None:
+            if len(input_shapes) != len(func.params) - 1:
+                raise ValueError("predict input shape arguments must match number of function parameters excluding model params arg")
+        else:
+            if len(input_shapes) != len(func.params):
+                raise ValueError("predict input shape arugments must match number of function parameters")
+
+        inputs_list = []
+        for idx in range(len(func.params)):
+            if params is not None and idx == len(func.params) - 1:
+                continue  
+            if is_tensor(func, func.params[idx]):  
+                if isinstance(func, tirx.Function):
+                    # Add the extra .dtype to coerce the TVM DataType object to a string from numpy
+                    dtype = func.params[idx].dtype.dtype
+                else:                    
+                    dtype = func.params[idx].ty.dtype.dtype
+                # Decrement the index if model params are included in the function's arguments
+                inputs_list.append(tvm_tirx.runtime.tensor(np.zeros(input_shapes[idx], dtype=dtype), device))
+
+        # Append params to the call args if not none
+        if params is not None:
+            inputs_list.append(params)
+
+        return inputs_list

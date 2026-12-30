@@ -274,6 +274,7 @@ dependencies = [
     { name = "apache-tvm-tirx" },
     { name = "cuda-bindings", marker = "sys_platform == 'linux'" },
     { name = "modal" },
+    { name = "numpy" },
     { name = "scikit-learn" },
     { name = "seaborn" },
 ]
@@ -289,6 +290,7 @@ requires-dist = [
     { name = "apache-tvm-tirx", specifier = ">=0.1.0" },
     { name = "cuda-bindings", marker = "sys_platform == 'linux'", specifier = ">=13.5.1" },
     { name = "modal", specifier = ">=1.7.1" },
+    { name = "numpy", specifier = ">=2.5.5" },
     { name = "scikit-learn", specifier = ">=1.10.0" },
     { name = "seaborn", specifier = ">=0.13.2" },
 ]
