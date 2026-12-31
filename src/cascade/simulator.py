@@ -71,6 +71,7 @@ class Simulator:
         input_shapes: list[tuple],
         executable=None,
         params: Any | None = None,
+        repeats: int | None = None,
     ):
         # Store the func_name being executed to verify that simulation occurs for the same, profiled function
         self.func_name = func_name
@@ -87,7 +88,7 @@ class Simulator:
         # Execute a warm-up run
         vm[func_name](*call_args)
         device.sync()
-        
+
         # Start a perf_counter_ns to record the end-to-end timing of function execution
         start = perf_counter_ns()
         vm[func_name](*call_args)
@@ -95,6 +96,19 @@ class Simulator:
 
         # Store the end-to-end duration of the function's execution in ms
         duration = (perf_counter_ns() - start) / 1e6
+
+        # If repeats are on, execute the function multiple times and return the median of all recorded durations
+        if repeats is not None:
+            durations = [duration]
+            for _ in range(repeats):
+                start = perf_counter_ns()
+                vm[func_name](*call_args)
+                device.sync()
+                durations.append((perf_counter_ns() - start) / 1e6)
+            # Save the median to duration
+            duration = np.median(durations)
+
+        # Save the function's end-to-end duration for regression
         self.e2e_timings.append((input_shapes, duration))
 
         # Attach the profiler callable to get per-function timing in CUDA events during VM execution
@@ -207,7 +221,7 @@ class Simulator:
             # Store the regression
             self.regressions[fcn_name] = reg
 
-        e2e_reg = Ridge(alpha=1)
+        e2e_reg = make_pipeline(StandardScaler(), Ridge(alpha=1))
 
         # Stub the module for simulation
         self.stubbed_ex = self.stub_module()

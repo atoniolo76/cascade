@@ -133,13 +133,13 @@ def profile_model(
     # Loop over all training samples and profile the function
     for input_shape in train.values():
         training.profile(
-            func_name, input_shape, executable=executable, params=params
+            func_name, input_shape, executable=executable, params=params, repeats=10
         )
 
     # Loop over all held-out samples and profile the function to generate e2e timings for accuracy comparison
     for input_shape in test.values():
         held_out.profile(
-            func_name, input_shape, executable=executable, params=params
+            func_name, input_shape, executable=executable, params=params, repeats=10
         )
 
     return training, held_out
