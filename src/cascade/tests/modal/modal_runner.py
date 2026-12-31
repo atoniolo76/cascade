@@ -205,16 +205,16 @@ def run_on_cpu():
 
     # Run the training recipe for fitting regression models on per-kernel timings and 
     # whole function exection
-    training.learn(params=params)
+    training.learn("embed", params=params)
 
     rows = []
     # Run predict() function on training inputs and compare to e2e timings from profiling
-    for input_shape, measured_e2e_time in training.e2e_timings:
+    for input_shape, measured_e2e_time in training.e2e_timings["embed"]:
         predicted = training.predict("embed", input_shape, params=params)
         rows.append(("train", measured_e2e_time, predicted))
 
     # Run predict() function on held-out inputs and compare to uninstrumented e2e timings
-    for input_shape, measured_e2e_time in held_out.e2e_timings:
+    for input_shape, measured_e2e_time in held_out.e2e_timings["embed"]:
         predicted = training.predict("embed", input_shape, params=params)
         rows.append(("test", measured_e2e_time, predicted))
 

@@ -39,10 +39,10 @@ class Simulator:
     profiler: Profiler
     # maps function names to a scikit-learn estimator of a per-kernel runtime duration (ms)
     regressions: dict[str, BaseEstimator]
-    # contains a scikit-learn estimator of the function's end-to-end execution
-    e2e_reg: BaseEstimator 
+    # maps Relax function names a scikit-learn estimator of the function's end-to-end execution
+    e2e_regressions: dict[str, BaseEstimator] 
     # stores end-to-end timing of model. simulator supports only one run of the profiler at a time (ms)
-    e2e_timings: list[tuple[Any, float]]
+    e2e_timings: dict[str, list[tuple[Any, float]]]
     # stores live simulation execution timings for predict()'s final timing artifact
     call_timings: list[float]
     # TODO: simulator only supports modeling one type of function per-model, like a forward pass or prefill call
@@ -57,12 +57,13 @@ class Simulator:
         self.call_timings = list()
         self.functions = dict()
         self.regressions = dict()
-        self.e2e_timings = list()
+        self.e2e_regressions = dict()
         for gv, func in self.model.functions_items():  
             # External functions do not have a name_hint, so they are identified by global symbol
             # A function has exclusively a global_symbol or name_hint, so names are unique during profiling
             func_symbol = func.attrs.get("global_symbol") or gv.name_hint
             self.functions[func_symbol] = func
+        self.e2e_timings = {func_symbol: [] for func_symbol in self.functions.keys()}
         self.profiler = Profiler(list(self.functions.keys()))
 
     def profile(
@@ -109,7 +110,7 @@ class Simulator:
             duration = np.median(durations)
 
         # Save the function's end-to-end duration for regression
-        self.e2e_timings.append((input_shapes, duration))
+        self.e2e_timings[func_name].append((input_shapes, duration))
 
         # Attach the profiler callable to get per-function timing in CUDA events during VM execution
         vm.set_instrument(self.profiler.__call__)
@@ -184,7 +185,7 @@ class Simulator:
     # learn uses regression to fit a model of the per-kernel timings
     # the function is currently implemented using a ridge regression because dimensions of an input shape
     # may have a correlation with end-to-end performance.
-    def learn(self, params: Any | None = None):
+    def learn(self, func_name: str, params: Any | None = None):
         # Require that profile() has already been executed and added e2e timings
         if not self.e2e_timings:
             raise ValueError("missing e2e timings to train regression model")
@@ -231,17 +232,17 @@ class Simulator:
         vm = relax.VirtualMachine(self.stubbed_ex, device)
 
         # Execute a warm-up run using the first inputs present
-        if len(self.e2e_timings) == 0:
+        if len(self.e2e_timings[func_name]) == 0:
             raise ValueError("missing e2e timings from profiling in order to train e2e regression model")
-        warmup_input_shapes = self.e2e_timings[0][0]
+        warmup_input_shapes = self.e2e_timings[func_name][0][0]
         call_args = self.materialize_inputs(
-            self.func_name, device, warmup_input_shapes, params
+            func_name, device, warmup_input_shapes, params
         )
-        vm[self.func_name](*call_args)
+        vm[func_name](*call_args)
         device.sync()
 
         # Zip the profiled function inputs and outputs into lists.
-        all_input_shapes, timings = map(list, zip(*self.e2e_timings))
+        all_input_shapes, timings = map(list, zip(*self.e2e_timings[func_name]))
 
         # Create an output array to contain lists of the per-kernel timings
         vm_kernel_timings = list()
@@ -253,9 +254,9 @@ class Simulator:
         for input_shapes in all_input_shapes:
             self.call_timings = []
             call_args = self.materialize_inputs(
-                self.func_name, device, input_shapes, params
+                func_name, device, input_shapes, params
             )
-            vm[self.func_name](*call_args)
+            vm[func_name](*call_args)
             device.sync()
             vm_kernel_timings.append(self.call_timings)
 
@@ -265,13 +266,10 @@ class Simulator:
         # TODO: experiment with using function inputs as well?
         e2e_reg.fit(vm_kernel_timings, timings)
 
-        self.e2e_reg = e2e_reg
+        self.e2e_regressions[func_name] = e2e_reg
 
     # predict returns an end-to-end predicted timing of how long the requested function takes to execute
     def predict(self, func_name: str, input_shapes: list[tuple], params: Any | None = None) -> float:
-        if func_name != self.func_name:
-            raise ValueError("Predicting performance of different function than profiled")
-
         # Create the CPU device for simulation
         device = tvm_tirx.cpu()
 
@@ -280,7 +278,7 @@ class Simulator:
 
         # Execute a warm-up run using the specified inputs
         call_args = self.materialize_inputs(func_name, device, input_shapes, params)
-        vm[self.func_name](*call_args)
+        vm[func_name](*call_args)
         device.sync()
 
         # Instrument the VM with this class's callable method for running per-kernel predictions
@@ -290,11 +288,11 @@ class Simulator:
         self.call_timings = list()
 
         # Run the VM to get per-kernel timings
-        vm[self.func_name](*call_args)
+        vm[func_name](*call_args)
         device.sync()
 
         # Generate an end-to-end prediction using the trained regression model
-        return float(self.e2e_reg.predict([self.call_timings])[0])
+        return float(self.e2e_regressions[func_name].predict([self.call_timings])[0])
 
     # Helper to generate zeroed runtime tensors from input shapes and model parameters (params)
     def materialize_inputs(self, func_name: str, device, input_shapes: list[tuple], params: Any | None = None) -> list:
