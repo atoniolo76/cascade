@@ -58,7 +58,7 @@ def _download_weights():
     snapshot_download(HF_MODEL, local_dir=WEIGHTS_DIR)
 
 
-image = (
+base_image = (
     modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.12")
     .apt_install("git", "build-essential", "wget", "gnupg", "zlib1g-dev", "libzstd-dev")
     .apt_install("libxml2-dev", "libedit-dev")
@@ -91,12 +91,12 @@ image = (
             "TVM_TIRX_LIBRARY_PATH": f"{TVM_DIR}/build/lib",
         }
     )
-    .add_local_python_source("cascade_vm")
 )
+image = base_image.add_local_python_source("cascade_vm")
 
 
-def _run_tutorial():
-    """Execute the tutorial unmodified except for pointing it at the downloaded weights."""
+def _run_tutorial(generate=True, executable=None):
+    """Run the tutorial with local weights and optionally skip the generation demo."""
     import runpy
     import tempfile
 
@@ -105,6 +105,21 @@ def _run_tutorial():
     if source.count(placeholder) != 1:
         raise RuntimeError("Tutorial weight path placeholder not found")
     source = source.replace(placeholder, f'HF_WEIGHT_PATH = Path("{WEIGHTS_DIR}")\n')
+    if not generate:
+        weights, demo = source.split("# Deploy the compiled model", 1)
+        source = weights + "IS_IN_CI = True\n\n# Deploy the compiled model" + demo
+    if executable is not None and executable.exists():
+        definitions, export = source.split("# Export the model to Relax IRModule", 1)
+        _, inference = export.split("vm = relax.VirtualMachine(ex, dev)\n", 1)
+        names = json.loads(executable.with_suffix(".json").read_text())
+        source = (
+            definitions
+            + "model_config = LlamaConfig()\n"
+            + f"named_params = dict.fromkeys({names!r})\n"
+            + f"ex = tvm_tirx.runtime.load_module({str(executable)!r})\n"
+            + "vm = relax.VirtualMachine(ex, dev)\n"
+            + inference
+        )
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "optimize_llm.py"
         path.write_text(source)
