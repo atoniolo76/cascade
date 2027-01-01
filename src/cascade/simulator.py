@@ -45,9 +45,6 @@ class Simulator:
     e2e_timings: dict[str, list[tuple[Any, float]]]
     # stores live simulation execution timings for predict()'s final timing artifact
     call_timings: list[float]
-    # TODO: simulator only supports modeling one type of function per-model, like a forward pass or prefill call
-    # Create multiple simulators if you want to simulate various types of functions (prefill vs decode for example)
-    func_name: str
 
     def __init__(self, model: IRModule, hardware: Target, simulate_delay: bool = False):
         self.model = model
@@ -64,7 +61,7 @@ class Simulator:
             func_symbol = func.attrs.get("global_symbol") or gv.name_hint
             self.functions[func_symbol] = func
         self.e2e_timings = {func_symbol: [] for func_symbol in self.functions.keys()}
-        self.profiler = Profiler(list(self.functions.keys()))
+        self.profiler = Profiler(list(self.functions.keys()), self.functions)
 
     def profile(
         self,
