@@ -69,6 +69,7 @@ class Simulator:
         input_shapes: list[tuple],
         executable=None,
         params: Any | None = None,
+        kv_cache: Any | None = None,
         repeats: int | None = None,
     ):
         # Store the func_name being executed to verify that simulation occurs for the same, profiled function
@@ -81,7 +82,7 @@ class Simulator:
         vm = relax.VirtualMachine(executable, device)
         self.profiler.device = device
 
-        call_args = self.materialize_inputs(func_name, device, input_shapes, params)
+        call_args = self.materialize_inputs(func_name, device, input_shapes, kv_cache, params)
 
         # Execute a warm-up run
         vm[func_name](*call_args)
@@ -233,7 +234,7 @@ class Simulator:
             raise ValueError("missing e2e timings from profiling in order to train e2e regression model")
         warmup_input_shapes = self.e2e_timings[func_name][0][0]
         call_args = self.materialize_inputs(
-            func_name, device, warmup_input_shapes, params
+            func_name, device, warmup_input_shapes, params=params
         )
         vm[func_name](*call_args)
         device.sync()
@@ -251,7 +252,7 @@ class Simulator:
         for input_shapes in all_input_shapes:
             self.call_timings = []
             call_args = self.materialize_inputs(
-                func_name, device, input_shapes, params
+                func_name, device, input_shapes, params=params
             )
             vm[func_name](*call_args)
             device.sync()
@@ -274,7 +275,9 @@ class Simulator:
         vm = relax.VirtualMachine(self.stubbed_ex, device)
 
         # Execute a warm-up run using the specified inputs
-        call_args = self.materialize_inputs(func_name, device, input_shapes, params)
+        call_args = self.materialize_inputs(
+            func_name, device, input_shapes, params=params
+        )
         vm[func_name](*call_args)
         device.sync()
 
@@ -292,7 +295,7 @@ class Simulator:
         return float(self.e2e_regressions[func_name].predict([self.call_timings])[0])
 
     # Helper to generate zeroed runtime tensors from input shapes and model parameters (params)
-    def materialize_inputs(self, func_name: str, device, input_shapes: list[tuple], params: Any | None = None) -> list:
+    def materialize_inputs(self, func_name: str, device, input_shapes: list[tuple], kv_cache: Any | None = None, params: Any | None = None) -> list:
         # Get the func from the IR module
         func = self.model[func_name]
 
@@ -308,26 +311,30 @@ class Simulator:
             else:
                 raise ValueError("function is not a TIRx or Relax function so cannot materialize inputs")
 
-        # Check that the number of input shapes matches the number of function parameters minus the model's parameters
         if params is not None:
-            if len(input_shapes) != len(func.params) - 1:
-                raise ValueError("predict input shape arguments must match number of function parameters excluding model params arg")
+            # Get all of the tensor-containing parameters excluding model parameters, which is at the end of func.params
+            tensor_params = [param for param in func.params[:-1] if is_tensor(func, param)]
         else:
-            if len(input_shapes) != len(func.params):
-                raise ValueError("predict input shape arugments must match number of function parameters")
+            tensor_params = [param for param in func.params if is_tensor(func, param)]
+        # Check that the number of input shapes matches the number of (tensor) parameters to prevent function call errors
+        if len(input_shapes) != len(tensor_params):
+            raise ValueError("input shapes must match the number of tensor function arguments")
 
         inputs_list = []
-        for idx in range(len(func.params)):
-            if params is not None and idx == len(func.params) - 1:
-                continue  
-            if is_tensor(func, func.params[idx]):  
-                if isinstance(func, tirx.Function):
-                    # Add the extra .dtype to coerce the TVM DataType object to a string from numpy
-                    dtype = func.params[idx].dtype.dtype
-                else:                    
-                    dtype = func.params[idx].ty.dtype.dtype
-                # Decrement the index if model params are included in the function's arguments
-                inputs_list.append(tvm_tirx.runtime.tensor(np.zeros(input_shapes[idx], dtype=dtype), device))
+        for input_shape, func_param in zip(input_shapes, tensor_params):
+            if isinstance(func, tirx.Function):
+                # TVM DataType is not a string. Coerce it into one for numpy via the extra .dtype
+                dtype = func_param.dtype.dtype
+            else:
+                dtype = func_param.ty.dtype.dtype
+            # Create the zeroed tensor from input_shape with the specified datatype
+            inputs_list.append(
+                tvm_tirx.runtime.tensor(np.zeros(input_shape, dtype=dtype), device)
+            )
+
+        # Append kv_cache to params if not none
+        if kv_cache is not None:
+            inputs_list.append(kv_cache)
 
         # Append params to the call args if not none
         if params is not None:
